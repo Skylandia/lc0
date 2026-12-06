@@ -29,19 +29,16 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <vector>
 
 namespace lczero {
 namespace hip_backend {
 namespace {
 
 constexpr size_t kWorkspaceBytes = 32 * 1024 * 1024;
-constexpr int kMaxHeuristicAlgos = 16;
+constexpr size_t kMaxTuneBytes = 256 * 1024 * 1024;
+constexpr int kMaxHeuristicAlgos = 8;
+constexpr uint64_t kMinAutotuneElems = 32768;
 
-// RAII guard that temporarily switches the calling thread's HIP stream capture
-// mode to Relaxed so one-time initialization / autotuning on a private stream
-// can run safely even if the caller's compute stream is currently capturing a
-// HIP graph.
 class ScopedRelaxedCapture {
  public:
   ScopedRelaxedCapture() {
@@ -59,6 +56,16 @@ class ScopedRelaxedCapture {
   bool active_ = false;
 };
 
+inline size_t Align256(size_t v) {
+  return (v + 255u) & ~static_cast<size_t>(255u);
+}
+
+inline int64_t CompactStride(int64_t orig_stride, int64_t ld, uint64_t cols) {
+  if (orig_stride == 0) return 0;
+  const int64_t min_elems = ld * static_cast<int64_t>(cols);
+  return (min_elems + 255) & ~static_cast<int64_t>(255);
+}
+
 size_t ElementSize(hipDataType dt) {
   switch (dt) {
     case HIP_R_16F:
@@ -71,12 +78,27 @@ size_t ElementSize(hipDataType dt) {
   }
 }
 
+bool HasBiasEpilogue(hipblasLtEpilogue_t epilogue) {
+  return epilogue == HIPBLASLT_EPILOGUE_BIAS ||
+         epilogue == HIPBLASLT_EPILOGUE_RELU_BIAS ||
+         epilogue == HIPBLASLT_EPILOGUE_GELU_BIAS;
+}
+
 bool AutotuneEnabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("LC0_HIPBLASLT_AUTOTUNE");
     return !(env != nullptr && env[0] == '0' && env[1] == '\0');
   }();
   return enabled;
+}
+
+bool ShouldAutotune(int m, int n, int k, int batchCount) {
+  if (!AutotuneEnabled() || m <= 4 || n <= 2) return false;
+  const uint64_t elems = static_cast<uint64_t>(m) *
+                          static_cast<uint64_t>(n) *
+                          static_cast<uint64_t>(k) *
+                          static_cast<uint64_t>(std::max(1, batchCount));
+  return elems >= kMinAutotuneElems;
 }
 
 struct GemmKey {
@@ -126,18 +148,39 @@ struct GemmKeyHash {
     mix((static_cast<uint64_t>(key.lda) << 32) | static_cast<uint32_t>(key.ldb));
     mix((static_cast<uint64_t>(key.ldc) << 32) |
         static_cast<uint32_t>(key.epilogue));
-    mix(static_cast<uint64_t>(key.strideA));
-    mix(static_cast<uint64_t>(key.strideB));
-    mix(static_cast<uint64_t>(key.strideC));
-    mix(static_cast<uint64_t>(key.biasType));
+    mix(key.strideA);
+    mix(key.strideB);
+    mix(key.strideC);
+    mix(key.biasType);
     return h;
   }
 };
+
+struct MatrixDims {
+  uint64_t rowsA, colsA;
+  uint64_t rowsB, colsB;
+};
+
+inline MatrixDims ComputeDims(const GemmKey& key) {
+  const auto transa = static_cast<hipblasOperation_t>(key.transa);
+  const auto transb = static_cast<hipblasOperation_t>(key.transb);
+  return {
+      (transa == HIPBLAS_OP_N) ? static_cast<uint64_t>(key.m)
+                               : static_cast<uint64_t>(key.k),
+      (transa == HIPBLAS_OP_N) ? static_cast<uint64_t>(key.k)
+                               : static_cast<uint64_t>(key.m),
+      (transb == HIPBLAS_OP_N) ? static_cast<uint64_t>(key.k)
+                               : static_cast<uint64_t>(key.n),
+      (transb == HIPBLAS_OP_N) ? static_cast<uint64_t>(key.n)
+                               : static_cast<uint64_t>(key.k),
+  };
+}
 
 struct CachedPlan {
   bool valid = false;
   hipblasLtMatmulAlgo_t algo{};
   size_t workspace_size = 0;
+  mutable std::mutex bias_mutex;
   hipblasLtMatmulDesc_t desc = nullptr;
   hipblasLtMatrixLayout_t layA = nullptr;
   hipblasLtMatrixLayout_t layB = nullptr;
@@ -149,18 +192,15 @@ hipblasStatus_t CreateMatrixLayout(hipblasLtMatrixLayout_t* layout,
                                    uint64_t cols, int64_t ld, int batchCount,
                                    int64_t stride) {
   hipblasStatus_t st = hipblasLtMatrixLayoutCreate(layout, dtype, rows, cols, ld);
+  if (st != HIPBLAS_STATUS_SUCCESS || batchCount <= 1) return st;
+
+  st = hipblasLtMatrixLayoutSetAttribute(
+      *layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batchCount,
+      sizeof(batchCount));
   if (st != HIPBLAS_STATUS_SUCCESS) return st;
-  if (batchCount > 1) {
-    st = hipblasLtMatrixLayoutSetAttribute(
-        *layout, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batchCount,
-        sizeof(batchCount));
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
-    st = hipblasLtMatrixLayoutSetAttribute(
-        *layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
-        sizeof(stride));
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
-  }
-  return HIPBLAS_STATUS_SUCCESS;
+  return hipblasLtMatrixLayoutSetAttribute(
+      *layout, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
+      sizeof(stride));
 }
 
 hipblasStatus_t CreateMatmulDesc(hipblasLtMatmulDesc_t* desc,
@@ -171,27 +211,24 @@ hipblasStatus_t CreateMatmulDesc(hipblasLtMatmulDesc_t* desc,
   hipblasStatus_t st =
       hipblasLtMatmulDescCreate(desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
   if (st != HIPBLAS_STATUS_SUCCESS) return st;
-  st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_TRANSA,
-                                       &transa, sizeof(transa));
-  if (st != HIPBLAS_STATUS_SUCCESS) return st;
-  st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_TRANSB,
-                                       &transb, sizeof(transb));
-  if (st != HIPBLAS_STATUS_SUCCESS) return st;
+
+  auto set_attr = [&](hipblasLtMatmulDescAttributes_t attr, const void* val,
+                      size_t sz) {
+    if (st == HIPBLAS_STATUS_SUCCESS) {
+      st = hipblasLtMatmulDescSetAttribute(*desc, attr, val, sz);
+    }
+  };
+
+  set_attr(HIPBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+  set_attr(HIPBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
   if (epilogue != HIPBLASLT_EPILOGUE_DEFAULT) {
-    st = hipblasLtMatmulDescSetAttribute(*desc, HIPBLASLT_MATMUL_DESC_EPILOGUE,
-                                         &epilogue, sizeof(epilogue));
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
+    set_attr(HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
   }
   if (bias != nullptr) {
-    st = hipblasLtMatmulDescSetAttribute(
-        *desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
-    st = hipblasLtMatmulDescSetAttribute(
-        *desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &biasType,
-        sizeof(biasType));
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
+    set_attr(HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    set_attr(HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &biasType, sizeof(biasType));
   }
-  return HIPBLAS_STATUS_SUCCESS;
+  return st;
 }
 
 struct DeviceState {
@@ -202,28 +239,23 @@ struct DeviceState {
   hipEvent_t ev_stop = nullptr;
   void* tune_ws = nullptr;
 
-  // Scratch buffers used exclusively for one-time algorithm autotuning.
   void* tune_buf = nullptr;
   size_t tune_buf_bytes = 0;
   std::mutex tune_mutex;
 
-  // Per-stream workspace buffers (allows concurrent multi_stream execution).
   std::mutex ws_mutex;
   std::unordered_map<hipStream_t, void*> stream_workspaces;
 
   bool Init(int dev) {
     ScopedRelaxedCapture relaxed;
     device = dev;
-    if (hipSetDevice(dev) != hipSuccess) return false;
-    if (hipblasLtCreate(&lt_handle) != HIPBLAS_STATUS_SUCCESS) return false;
-    if (hipStreamCreateWithFlags(&tune_stream, hipStreamNonBlocking) !=
-        hipSuccess) {
-      return false;
-    }
-    if (hipEventCreate(&ev_start) != hipSuccess) return false;
-    if (hipEventCreate(&ev_stop) != hipSuccess) return false;
-    if (hipMalloc(&tune_ws, kWorkspaceBytes) != hipSuccess) return false;
-    return true;
+    return hipSetDevice(dev) == hipSuccess &&
+           hipblasLtCreate(&lt_handle) == HIPBLAS_STATUS_SUCCESS &&
+           hipStreamCreateWithFlags(&tune_stream, hipStreamNonBlocking) ==
+               hipSuccess &&
+           hipEventCreate(&ev_start) == hipSuccess &&
+           hipEventCreate(&ev_stop) == hipSuccess &&
+           hipMalloc(&tune_ws, kWorkspaceBytes) == hipSuccess;
   }
 
   void* GetWorkspace(hipStream_t stream) {
@@ -262,8 +294,6 @@ struct DeviceState {
 
 class HipblasLtManager {
  public:
-  // Intentionally leaked singleton so HIP/hipBLASLt teardown never races with
-  // static destruction after main() exits.
   static HipblasLtManager& Instance() {
     static HipblasLtManager* instance = new HipblasLtManager();
     return *instance;
@@ -289,71 +319,55 @@ class HipblasLtManager {
     {
       std::shared_lock<std::shared_mutex> lock(cache_mutex_);
       auto it = plan_cache_.find(key);
-      if (it != plan_cache_.end()) return &it->second;
+      if (it != plan_cache_.end()) return it->second.get();
     }
 
-    CachedPlan plan = BuildPlan(dev, key);
+    auto ptr = BuildPlan(dev, key);
 
     std::unique_lock<std::shared_mutex> lock(cache_mutex_);
-    auto [it, inserted] = plan_cache_.emplace(key, plan);
-    if (!inserted) {
-      // Another thread built the same plan concurrently; free our duplicate.
-      if (plan.desc) (void)hipblasLtMatmulDescDestroy(plan.desc);
-      if (plan.layA) (void)hipblasLtMatrixLayoutDestroy(plan.layA);
-      if (plan.layB) (void)hipblasLtMatrixLayoutDestroy(plan.layB);
-      if (plan.layC) (void)hipblasLtMatrixLayoutDestroy(plan.layC);
+    auto [it, inserted] = plan_cache_.emplace(key, std::move(ptr));
+    if (!inserted && it->second != nullptr) {
+      return it->second.get();
     }
-    return &it->second;
+    return it->second.get();
   }
 
  private:
-  CachedPlan BuildPlan(DeviceState* dev, const GemmKey& key) {
+  std::unique_ptr<CachedPlan> BuildPlan(DeviceState* dev, const GemmKey& key) {
     ScopedRelaxedCapture relaxed;
-    CachedPlan plan;
+    auto plan = std::make_unique<CachedPlan>();
 
+    const auto dims = ComputeDims(key);
     const auto transa = static_cast<hipblasOperation_t>(key.transa);
     const auto transb = static_cast<hipblasOperation_t>(key.transb);
-    const auto aType = static_cast<hipDataType>(key.aType);
-    const auto bType = static_cast<hipDataType>(key.bType);
-    const auto cType = static_cast<hipDataType>(key.cType);
-    const auto biasType = static_cast<hipDataType>(key.biasType);
     const auto epilogue = static_cast<hipblasLtEpilogue_t>(key.epilogue);
+    const auto biasType = static_cast<hipDataType>(key.biasType);
 
-    const uint64_t rowsA = (transa == HIPBLAS_OP_N) ? key.m : key.k;
-    const uint64_t colsA = (transa == HIPBLAS_OP_N) ? key.k : key.m;
-    const uint64_t rowsB = (transb == HIPBLAS_OP_N) ? key.k : key.n;
-    const uint64_t colsB = (transb == HIPBLAS_OP_N) ? key.n : key.k;
-
-    if (CreateMatrixLayout(&plan.layA, aType, rowsA, colsA, key.lda,
-                           key.batchCount, key.strideA) !=
-            HIPBLAS_STATUS_SUCCESS ||
-        CreateMatrixLayout(&plan.layB, bType, rowsB, colsB, key.ldb,
-                           key.batchCount, key.strideB) !=
-            HIPBLAS_STATUS_SUCCESS ||
-        CreateMatrixLayout(&plan.layC, cType, key.m, key.n, key.ldc,
-                           key.batchCount, key.strideC) !=
-            HIPBLAS_STATUS_SUCCESS) {
-      DestroyPlan(plan);
-      return {};
+    if (CreateMatrixLayout(&plan->layA, static_cast<hipDataType>(key.aType),
+                           dims.rowsA, dims.colsA, key.lda, key.batchCount,
+                           key.strideA) != HIPBLAS_STATUS_SUCCESS ||
+        CreateMatrixLayout(&plan->layB, static_cast<hipDataType>(key.bType),
+                           dims.rowsB, dims.colsB, key.ldb, key.batchCount,
+                           key.strideB) != HIPBLAS_STATUS_SUCCESS ||
+        CreateMatrixLayout(&plan->layC, static_cast<hipDataType>(key.cType),
+                           key.m, key.n, key.ldc, key.batchCount,
+                           key.strideC) != HIPBLAS_STATUS_SUCCESS) {
+      DestroyPlan(*plan);
+      return plan;
     }
 
-    // For epilogues that require a bias pointer, pass a non-null placeholder
-    // during heuristic lookup; execution sets the real bias pointer per call.
-    const bool has_bias = (epilogue == HIPBLASLT_EPILOGUE_BIAS ||
-                           epilogue == HIPBLASLT_EPILOGUE_RELU_BIAS ||
-                           epilogue == HIPBLASLT_EPILOGUE_GELU_BIAS);
+    const bool has_bias = HasBiasEpilogue(epilogue);
     const void* placeholder_bias = has_bias ? dev->tune_ws : nullptr;
-
-    if (CreateMatmulDesc(&plan.desc, transa, transb, epilogue, placeholder_bias,
+    if (CreateMatmulDesc(&plan->desc, transa, transb, epilogue, placeholder_bias,
                          biasType) != HIPBLAS_STATUS_SUCCESS) {
-      DestroyPlan(plan);
-      return {};
+      DestroyPlan(*plan);
+      return plan;
     }
 
     hipblasLtMatmulPreference_t pref = nullptr;
     if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) {
-      DestroyPlan(plan);
-      return {};
+      DestroyPlan(*plan);
+      return plan;
     }
     const size_t max_ws = kWorkspaceBytes;
     (void)hipblasLtMatmulPreferenceSetAttribute(
@@ -363,42 +377,37 @@ class HipblasLtManager {
     hipblasLtMatmulHeuristicResult_t results[kMaxHeuristicAlgos];
     int returned = 0;
     hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
-        dev->lt_handle, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
+        dev->lt_handle, plan->desc, plan->layA, plan->layB, plan->layC, plan->layC,
         pref, kMaxHeuristicAlgos, results, &returned);
     (void)hipblasLtMatmulPreferenceDestroy(pref);
 
     if (st != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
-      DestroyPlan(plan);
-      return {};
+      DestroyPlan(*plan);
+      return plan;
     }
 
     int best_idx = 0;
-    if (returned > 1 && AutotuneEnabled()) {
-      best_idx = Autotune(dev, key, plan, results, returned, has_bias);
+    if (returned > 1 && ShouldAutotune(key.m, key.n, key.k, key.batchCount)) {
+      best_idx = Autotune(dev, key, dims, *plan, results, returned, has_bias);
     }
 
-    plan.algo = results[best_idx].algo;
-    plan.workspace_size = results[best_idx].workspaceSize;
-    plan.valid = true;
+    plan->algo = results[best_idx].algo;
+    plan->workspace_size = results[best_idx].workspaceSize;
+    plan->valid = true;
     return plan;
   }
 
-  int Autotune(DeviceState* dev, const GemmKey& key, const CachedPlan& plan,
+  int Autotune(DeviceState* dev, const GemmKey& key, const MatrixDims& dims,
+               const CachedPlan& plan,
                const hipblasLtMatmulHeuristicResult_t* results, int count,
                bool has_bias) {
+    if (hipSetDevice(dev->device) != hipSuccess) return 0;
     std::lock_guard<std::mutex> lock(dev->tune_mutex);
 
-    const auto transa = static_cast<hipblasOperation_t>(key.transa);
-    const auto transb = static_cast<hipblasOperation_t>(key.transb);
     const auto aType = static_cast<hipDataType>(key.aType);
     const auto bType = static_cast<hipDataType>(key.bType);
     const auto cType = static_cast<hipDataType>(key.cType);
     const auto biasType = static_cast<hipDataType>(key.biasType);
-
-    const uint64_t rowsA = (transa == HIPBLAS_OP_N) ? key.m : key.k;
-    const uint64_t colsA = (transa == HIPBLAS_OP_N) ? key.k : key.m;
-    const uint64_t rowsB = (transb == HIPBLAS_OP_N) ? key.k : key.n;
-    const uint64_t colsB = (transb == HIPBLAS_OP_N) ? key.n : key.k;
 
     const size_t elemA = ElementSize(aType);
     const size_t elemB = ElementSize(bType);
@@ -406,41 +415,29 @@ class HipblasLtManager {
     const size_t elemBias = ElementSize(biasType);
     if (elemA == 0 || elemB == 0 || elemC == 0) return 0;
 
-    // Compact strides keep tuning memory bounded even when the caller spaces
-    // strided outputs far apart (e.g. QKV with max_batch_size stride = 128 MB).
-    auto compact_stride = [](int64_t orig_stride, int64_t ld, uint64_t cols) {
-      if (orig_stride == 0) return static_cast<int64_t>(0);
-      int64_t min_elems = ld * static_cast<int64_t>(cols);
-      return (min_elems + 255) & ~static_cast<int64_t>(255);
-    };
-
     const int64_t sA =
-        key.batchCount > 1 ? compact_stride(key.strideA, key.lda, colsA) : 0;
+        key.batchCount > 1 ? CompactStride(key.strideA, key.lda, dims.colsA) : 0;
     const int64_t sB =
-        key.batchCount > 1 ? compact_stride(key.strideB, key.ldb, colsB) : 0;
+        key.batchCount > 1 ? CompactStride(key.strideB, key.ldb, dims.colsB) : 0;
     const int64_t sC =
-        key.batchCount > 1 ? compact_stride(key.strideC, key.ldc, key.n) : 0;
-
-    auto align256 = [](size_t v) { return (v + 255) & ~static_cast<size_t>(255); };
+        key.batchCount > 1 ? CompactStride(key.strideC, key.ldc, key.n) : 0;
 
     const size_t elemsA =
         (sA > 0 ? static_cast<size_t>(sA) * key.batchCount
-                : static_cast<size_t>(key.lda) * colsA);
+                : static_cast<size_t>(key.lda) * dims.colsA);
     const size_t elemsB =
         (sB > 0 ? static_cast<size_t>(sB) * key.batchCount
-                : static_cast<size_t>(key.ldb) * colsB);
+                : static_cast<size_t>(key.ldb) * dims.colsB);
     const size_t elemsC =
         (sC > 0 ? static_cast<size_t>(sC) * key.batchCount
                 : static_cast<size_t>(key.ldc) * key.n);
 
-    const size_t bytesA = align256(elemsA * elemA);
-    const size_t bytesB = align256(elemsB * elemB);
-    const size_t bytesC = align256(elemsC * elemC);
-    const size_t bytesBias = has_bias ? align256(key.m * elemBias) : 0;
+    const size_t bytesA = Align256(elemsA * elemA);
+    const size_t bytesB = Align256(elemsB * elemB);
+    const size_t bytesC = Align256(elemsC * elemC);
+    const size_t bytesBias = has_bias ? Align256(key.m * elemBias) : 0;
     const size_t totalBytes = bytesA + bytesB + bytesC + bytesBias;
 
-    // Guard against huge allocations if an unusually large shape appears.
-    constexpr size_t kMaxTuneBytes = 256 * 1024 * 1024;
     if (totalBytes > kMaxTuneBytes || !dev->EnsureTuneBuffer(totalBytes)) {
       return 0;
     }
@@ -454,14 +451,14 @@ class HipblasLtManager {
     hipblasLtMatrixLayout_t layA = plan.layA;
     hipblasLtMatrixLayout_t layB = plan.layB;
     hipblasLtMatrixLayout_t layC = plan.layC;
-    bool custom_layouts =
+    const bool custom_layouts =
         (key.batchCount > 1 &&
          (sA != key.strideA || sB != key.strideB || sC != key.strideC));
     if (custom_layouts) {
       layA = layB = layC = nullptr;
-      if (CreateMatrixLayout(&layA, aType, rowsA, colsA, key.lda,
+      if (CreateMatrixLayout(&layA, aType, dims.rowsA, dims.colsA, key.lda,
                              key.batchCount, sA) != HIPBLAS_STATUS_SUCCESS ||
-          CreateMatrixLayout(&layB, bType, rowsB, colsB, key.ldb,
+          CreateMatrixLayout(&layB, bType, dims.rowsB, dims.colsB, key.ldb,
                              key.batchCount, sB) != HIPBLAS_STATUS_SUCCESS ||
           CreateMatrixLayout(&layC, cType, key.m, key.n, key.ldc,
                              key.batchCount, sC) != HIPBLAS_STATUS_SUCCESS) {
@@ -475,7 +472,8 @@ class HipblasLtManager {
     hipblasLtMatmulDesc_t desc = plan.desc;
     if (has_bias) {
       desc = nullptr;
-      if (CreateMatmulDesc(&desc, transa, transb,
+      if (CreateMatmulDesc(&desc, static_cast<hipblasOperation_t>(key.transa),
+                           static_cast<hipblasOperation_t>(key.transb),
                            static_cast<hipblasLtEpilogue_t>(key.epilogue),
                            ptrBias, biasType) != HIPBLAS_STATUS_SUCCESS) {
         if (custom_layouts) {
@@ -492,48 +490,35 @@ class HipblasLtManager {
     float best_ms = std::numeric_limits<float>::max();
     int best_idx = 0;
 
-    // Warm up the GPU clocks and hipBLASLt module loader before timing
-    // candidate 0 so early candidates aren't penalized by cold clocks.
     for (int i = 0; i < count; ++i) {
-      if (results[i].state == HIPBLAS_STATUS_SUCCESS &&
-          results[i].workspaceSize <= kWorkspaceBytes) {
-        (void)hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
-                              layB, &beta, ptrC, layC, ptrC, layC,
-                              &results[i].algo, dev->tune_ws, kWorkspaceBytes,
-                              dev->tune_stream);
-        (void)hipStreamSynchronize(dev->tune_stream);
-        break;
+      if (results[i].state != HIPBLAS_STATUS_SUCCESS ||
+          results[i].workspaceSize > kWorkspaceBytes) {
+        continue;
       }
-    }
 
-    for (int i = 0; i < count; ++i) {
-      if (results[i].state != HIPBLAS_STATUS_SUCCESS) continue;
-      if (results[i].workspaceSize > kWorkspaceBytes) continue;
-
-      // 2 warmup + 4 timed iterations reliably separate fast WMMA tiles from
-      // suboptimal candidates even for small shapes and dynamic GPU clocks.
-      hipblasStatus_t st = HIPBLAS_STATUS_SUCCESS;
-      for (int w = 0; w < 2; ++w) {
-        st = hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
-                             layB, &beta, ptrC, layC, ptrC, layC,
-                             &results[i].algo, dev->tune_ws, kWorkspaceBytes,
-                             dev->tune_stream);
-        if (st != HIPBLAS_STATUS_SUCCESS) break;
+      if (hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB, layB,
+                          &beta, ptrC, layC, ptrC, layC, &results[i].algo,
+                          dev->tune_ws, kWorkspaceBytes,
+                          dev->tune_stream) != HIPBLAS_STATUS_SUCCESS) {
+        continue;
       }
-      if (st != HIPBLAS_STATUS_SUCCESS) continue;
 
       if (hipEventRecord(dev->ev_start, dev->tune_stream) != hipSuccess) break;
-      constexpr int kIters = 4;
-      for (int it = 0; it < kIters; ++it) {
-        st = hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
-                             layB, &beta, ptrC, layC, ptrC, layC,
-                             &results[i].algo, dev->tune_ws, kWorkspaceBytes,
-                             dev->tune_stream);
-        if (st != HIPBLAS_STATUS_SUCCESS) break;
+      bool ok = true;
+      for (int it = 0; it < 2; ++it) {
+        if (hipblasLtMatmul(dev->lt_handle, desc, &alpha, ptrA, layA, ptrB,
+                            layB, &beta, ptrC, layC, ptrC, layC,
+                            &results[i].algo, dev->tune_ws, kWorkspaceBytes,
+                            dev->tune_stream) != HIPBLAS_STATUS_SUCCESS) {
+          ok = false;
+          break;
+        }
       }
-      if (st != HIPBLAS_STATUS_SUCCESS) continue;
-      if (hipEventRecord(dev->ev_stop, dev->tune_stream) != hipSuccess) break;
-      if (hipEventSynchronize(dev->ev_stop) != hipSuccess) break;
+      if (!ok) continue;
+      if (hipEventRecord(dev->ev_stop, dev->tune_stream) != hipSuccess ||
+          hipEventSynchronize(dev->ev_stop) != hipSuccess) {
+        break;
+      }
 
       float ms = 0.0f;
       if (hipEventElapsedTime(&ms, dev->ev_start, dev->ev_stop) == hipSuccess &&
@@ -555,18 +540,33 @@ class HipblasLtManager {
   }
 
   static void DestroyPlan(CachedPlan& plan) {
-    if (plan.desc) (void)hipblasLtMatmulDescDestroy(plan.desc);
-    if (plan.layA) (void)hipblasLtMatrixLayoutDestroy(plan.layA);
-    if (plan.layB) (void)hipblasLtMatrixLayoutDestroy(plan.layB);
-    if (plan.layC) (void)hipblasLtMatrixLayoutDestroy(plan.layC);
-    plan = {};
+    if (plan.desc) {
+      (void)hipblasLtMatmulDescDestroy(plan.desc);
+      plan.desc = nullptr;
+    }
+    if (plan.layA) {
+      (void)hipblasLtMatrixLayoutDestroy(plan.layA);
+      plan.layA = nullptr;
+    }
+    if (plan.layB) {
+      (void)hipblasLtMatrixLayoutDestroy(plan.layB);
+      plan.layB = nullptr;
+    }
+    if (plan.layC) {
+      (void)hipblasLtMatrixLayoutDestroy(plan.layC);
+      plan.layC = nullptr;
+    }
+    plan.algo = {};
+    plan.workspace_size = 0;
+    plan.valid = false;
   }
 
   std::shared_mutex dev_mutex_;
   std::unordered_map<int, std::unique_ptr<DeviceState>> devices_;
 
   std::shared_mutex cache_mutex_;
-  std::unordered_map<GemmKey, CachedPlan, GemmKeyHash> plan_cache_;
+  std::unordered_map<GemmKey, std::unique_ptr<CachedPlan>, GemmKeyHash>
+      plan_cache_;
 };
 
 }  // namespace
@@ -578,10 +578,8 @@ hipblasStatus_t HipblasLtGemm(
     hipDataType bType, int ldb, long long int strideB, float beta, void* C,
     hipDataType cType, int ldc, long long int strideC, int batchCount,
     const void* bias, hipDataType biasType, hipblasLtEpilogue_t epilogue) {
-  if (m <= 0 || n <= 0 || k <= 0 || batchCount <= 0) {
-    return HIPBLAS_STATUS_NOT_SUPPORTED;
-  }
-  if (ElementSize(aType) == 0 || ElementSize(bType) == 0 ||
+  if (m <= 0 || n <= 0 || k <= 0 || batchCount <= 0 ||
+      ElementSize(aType) == 0 || ElementSize(bType) == 0 ||
       ElementSize(cType) == 0) {
     return HIPBLAS_STATUS_NOT_SUPPORTED;
   }
@@ -621,15 +619,20 @@ hipblasStatus_t HipblasLtGemm(
     ws_size = kWorkspaceBytes;
   }
 
-  if (bias != nullptr) {
-    hipblasLtMatmulDesc_t desc = nullptr;
-    st = CreateMatmulDesc(&desc, transa, transb, epilogue, bias, biasType);
-    if (st != HIPBLAS_STATUS_SUCCESS) return st;
-    st = hipblasLtMatmul(dev->lt_handle, desc, &alpha, A, plan->layA, B,
-                         plan->layB, &beta, C, plan->layC, C, plan->layC,
-                         &plan->algo, ws, ws_size, stream);
-    (void)hipblasLtMatmulDescDestroy(desc);
-    return st;
+  if (bias != nullptr && HasBiasEpilogue(epilogue)) {
+    std::lock_guard<std::mutex> lock(plan->bias_mutex);
+    if (hipblasLtMatmulDescSetAttribute(
+            plan->desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias,
+            sizeof(bias)) == HIPBLAS_STATUS_SUCCESS) {
+      st = hipblasLtMatmul(dev->lt_handle, plan->desc, &alpha, A, plan->layA, B,
+                           plan->layB, &beta, C, plan->layC, C, plan->layC,
+                           &plan->algo, ws, ws_size, stream);
+      const void* null_bias = nullptr;
+      (void)hipblasLtMatmulDescSetAttribute(
+          plan->desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &null_bias,
+          sizeof(null_bias));
+      return st;
+    }
   }
 
   return hipblasLtMatmul(dev->lt_handle, plan->desc, &alpha, A, plan->layA, B,

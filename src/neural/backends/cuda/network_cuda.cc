@@ -258,6 +258,13 @@ class CudaNetwork : public Network {
     } else {
       opt_batch_size_ = deviceProp.multiProcessorCount * (6 - model_size);
     }
+#if defined(USE_HIP)
+    // On ROCm, graph capture is cheap and steady-state search batches exceed the
+    // default heuristic range: floor at 4x SM count so graphs cover typical eval
+    // sizes (measured ~+72% nps on AI PRO R9700 / gfx1201). An explicit
+    // "opt_batch" backend option still overrides this default.
+    opt_batch_size_ = std::max(opt_batch_size_, deviceProp.multiProcessorCount * 4);
+#endif
     opt_batch_size_ = options.GetOrDefault("opt_batch", opt_batch_size_);
 
     opt_batch_size_ = std::clamp(opt_batch_size_, min_batch_size_, max_batch_size_);

@@ -82,6 +82,7 @@
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
+#define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 
 // --- runtime: device / stream / event / memory ------------------------------
 #define cudaGetDeviceCount hipGetDeviceCount

@@ -409,6 +409,10 @@ void DispatchFusedMha(T* output, const T* q, const T* k, const T* v,
       LaunchFusedMhaDepth<T, 128>(output, q, k, v, q_bias, k_bias, v_bias, bias,
                                   batch_size, num_heads, scale, stream);
       break;
+    case 160:
+      LaunchFusedMhaDepth<T, 160>(output, q, k, v, q_bias, k_bias, v_bias, bias,
+                                  batch_size, num_heads, scale, stream);
+      break;
     default:
       throw Exception("Unsupported head depth for HIP Fused MHA.");
   }
@@ -417,6 +421,12 @@ void DispatchFusedMha(T* output, const T* q, const T* k, const T* v,
 }  // namespace
 
 bool hipFusedMHASupported(int depth) {
+  // NOTE: __GFX12__ is only defined during the *device* compilation pass of
+  // this .cu file; this function executes on the host, where clang defines no
+  // gfx macros at all. Rely on USE_HIP_FUSED_MHA (set by meson whenever the
+  // offload arch targets gfx12) so the host-side check does not silently
+  // report "unsupported" and disable fused MHA at runtime.
+#if defined(USE_HIP_FUSED_MHA) || defined(__GFX12__)
   switch (depth) {
     case 16:
     case 32:
@@ -425,10 +435,18 @@ bool hipFusedMHASupported(int depth) {
     case 80:
     case 96:
     case 128:
+    case 160:  // Insurance for larger-head nets (e.g. T60-class);
+               // LDS usage ~53.8 KB < 64 KB limit.
       return true;
     default:
       return false;
   }
+#else
+  // The kernel bodies compile to silent no-op stubs on non-gfx12 targets,
+  // so reporting support there would produce garbage output.
+  (void)depth;
+  return false;
+#endif
 }
 
 template <typename DataType>
